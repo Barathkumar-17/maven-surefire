@@ -20,13 +20,13 @@ package org.apache.maven.surefire.api.runorder;
 
 import java.io.BufferedWriter;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -38,6 +38,8 @@ import java.util.Map.Entry;
 import java.util.Scanner;
 import java.util.concurrent.ConcurrentHashMap;
 
+import org.apache.maven.plugin.surefire.log.api.ConsoleLogger;
+import org.apache.maven.plugin.surefire.log.api.NullConsoleLogger;
 import org.apache.maven.surefire.api.report.ReportEntry;
 import org.apache.maven.surefire.api.util.internal.ClassMethod;
 
@@ -62,25 +64,36 @@ public final class RunEntryStatisticsMap {
     }
 
     public static RunEntryStatisticsMap fromFile(File file) {
-        if (file.exists()) {
-            try {
-                return fromStream(new FileInputStream(file));
-            } catch (IOException e) {
-                throw new RuntimeException(e);
-            }
-        } else {
+        return fromFile(file, new NullConsoleLogger());
+    }
+
+    public static RunEntryStatisticsMap fromFile(File file, ConsoleLogger logger) {
+        String source = "the run order statistics file " + file;
+        // open the file straight away, checking whether it exists first races with whoever replaces it
+        try (InputStream is = Files.newInputStream(file.toPath())) {
+            return fromStream(is, source, logger);
+        } catch (NoSuchFileException e) {
+            return new RunEntryStatisticsMap();
+        } catch (IOException e) {
+            // the file only helps runOrder=balanced/failedfirst, not worth failing the build
+            logger.warning("Could not read " + source + ": " + e.getMessage());
             return new RunEntryStatisticsMap();
         }
     }
 
     public static RunEntryStatisticsMap fromStream(InputStream fileReader) {
+        return fromStream(fileReader, "the run order statistics", new NullConsoleLogger());
+    }
+
+    private static RunEntryStatisticsMap fromStream(InputStream fileReader, String source, ConsoleLogger logger) {
         Map<ClassMethod, RunEntryStatistics> result = new HashMap<>();
         try (Scanner scanner = new Scanner(fileReader, "UTF-8")) {
             RunEntryStatistics previous = null;
-            while (scanner.hasNextLine()) {
+            for (int lineNumber = 1; scanner.hasNextLine(); lineNumber++) {
                 String line = scanner.nextLine();
+                boolean continuation = line.startsWith(" ");
 
-                if (line.charAt(0) == ' ') {
+                if (continuation && previous != null) {
                     previous = new RunEntryStatistics(
                             previous.getRunTime(),
                             previous.getSuccessfulBuilds(),
@@ -91,35 +104,54 @@ public final class RunEntryStatisticsMap {
                         result.put(previous.getClassMethod(), previous);
                     }
 
-                    int to = line.indexOf(',');
-
-                    String successfulBuildsString = line.substring(0, to);
-                    int successfulBuilds = parseInt(successfulBuildsString);
-
-                    int from = 1 + to;
-                    to = line.indexOf(',', from + 1);
-
-                    String runTimeString = line.substring(from, to);
-                    int runTime = parseInt(runTimeString);
-
-                    from = 1 + to;
-                    to = line.indexOf(',', from + 1);
-
-                    String className = to == -1 ? line.substring(from) : line.substring(from, to);
-
-                    from = 1 + to;
-
-                    String methodName = to == -1 ? null : line.substring(from);
-
-                    ClassMethod classMethod = new ClassMethod(className, methodName);
-                    previous = new RunEntryStatistics(runTime, successfulBuilds, classMethod);
+                    // a continuation line with nothing to continue belongs to a line that was skipped
+                    previous = continuation ? null : parseEntry(line);
+                    if (previous == null) {
+                        logger.warning("Skipping malformed line " + lineNumber + " of " + source);
+                    }
                 }
+            }
+            // Scanner stops at a read error as if the file ended there
+            IOException readError = scanner.ioException();
+            if (readError != null) {
+                logger.warning("Could not read " + source + ": " + readError.getMessage());
+                return new RunEntryStatisticsMap();
             }
             if (previous != null) {
                 result.put(previous.getClassMethod(), previous);
             }
         }
         return new RunEntryStatisticsMap(result);
+    }
+
+    /**
+     * Parses {@code successfulBuilds,runTime,className[,methodName]}.
+     *
+     * @return the entry, or {@code null} if the line does not have that shape
+     */
+    private static RunEntryStatistics parseEntry(String line) {
+        int afterSuccessfulBuilds = line.indexOf(',');
+        int afterRunTime = line.indexOf(',', afterSuccessfulBuilds + 1);
+        if (afterRunTime == -1) {
+            return null;
+        }
+
+        int successfulBuilds;
+        int runTime;
+        try {
+            successfulBuilds = parseInt(line.substring(0, afterSuccessfulBuilds));
+            runTime = parseInt(line.substring(afterSuccessfulBuilds + 1, afterRunTime));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+
+        int afterClassName = line.indexOf(',', afterRunTime + 1);
+        String className = afterClassName == -1
+                ? line.substring(afterRunTime + 1)
+                : line.substring(afterRunTime + 1, afterClassName);
+        String methodName = afterClassName == -1 ? null : line.substring(afterClassName + 1);
+
+        return new RunEntryStatistics(runTime, successfulBuilds, new ClassMethod(className, methodName));
     }
 
     public void serialize(File statsFile) throws IOException {
